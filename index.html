@@ -1,0 +1,337 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>The Longest Snake</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07080d; overflow: hidden;
+               display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100vw; max-height: 100vh; }
+  #hint { position: fixed; left: 12px; bottom: 10px; color: #556; font: 12px monospace; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">space: pause &nbsp; R: restart &nbsp; V: record video</div>
+<script>
+// ---------------------------------------------------------------- config
+// URL options: ?format=portrait|reel|square  ?dur=30  ?pitch=6  ?t=12.5 (freeze on a frame)
+const Q = new URLSearchParams(location.search);
+const FORMATS = { portrait: [1080, 1350], reel: [1080, 1920], square: [1080, 1080] };
+const [CW, CH] = FORMATS[Q.get('format')] || FORMATS.portrait;
+const DUR = +Q.get('dur') || 30;          // seconds until fully zoomed out and settled
+const P = 8;                              // art pixels per grid cell
+const STEP_RATE = 30;                     // snake advances this many art pixels per second
+const S0 = 160;                           // screen px per cell at the start (close-up)
+const S1 = +Q.get('pitch') || 6;          // screen px per cell at the end (smaller = longer snake)
+const GAP = 8;                            // empty rows between the head's runway and the coils
+const HUD_H = Math.round(CH * 0.07);
+const Z0 = DUR * 3.5 / 30, Z1 = DUR * 23.5 / 30;   // zoom-out start / end times
+
+const COLS = 2 * Math.floor(CW * 0.9 / S1 / 2);
+const ROWS = 2 * Math.floor(((CH - HUD_H) * 0.95 / S1 - GAP - 1) / 2);
+
+const C = {
+  bg: '#1a1c2c', speck1: '#232842', speck2: '#2c3350', hud: '#0b0c14', hudLine: '#333c57',
+  o: '#14532d', G: '#38b764', D: '#257179', L: '#a7f070', Y: '#ffcd75',
+  w: '#f4f4f4', k: '#1a1c2c', tongue: '#e0445c', text: '#f4f4f4',
+};
+
+// ---------------------------------------------------------------- path
+// Generalized Hilbert curve ("gilbert") filling a COLS x ROWS rectangle.
+function gilbert(w, h) {
+  const out = [], sgn = Math.sign;
+  (function gen(x, y, ax, ay, bx, by) {
+    const w = Math.abs(ax + ay), h = Math.abs(bx + by);
+    const dax = sgn(ax), day = sgn(ay), dbx = sgn(bx), dby = sgn(by);
+    if (h === 1) { for (let i = 0; i < w; i++) { out.push(x, y); x += dax; y += day; } return; }
+    if (w === 1) { for (let i = 0; i < h; i++) { out.push(x, y); x += dbx; y += dby; } return; }
+    let ax2 = Math.floor(ax / 2), ay2 = Math.floor(ay / 2);
+    let bx2 = Math.floor(bx / 2), by2 = Math.floor(by / 2);
+    const w2 = Math.abs(ax2 + ay2), h2 = Math.abs(bx2 + by2);
+    if (2 * w > 3 * h) {
+      if (w2 % 2 && w > 2) { ax2 += dax; ay2 += day; }
+      gen(x, y, ax2, ay2, bx, by);
+      gen(x + ax2, y + ay2, ax - ax2, ay - ay2, bx, by);
+    } else {
+      if (h2 % 2 && h > 2) { bx2 += dbx; by2 += dby; }
+      gen(x, y, bx2, by2, ax2, ay2);
+      gen(x + bx2, y + by2, ax, ay, bx - bx2, by - by2);
+      gen(x + (ax - dax) + (bx2 - dbx), y + (ay - day) + (by2 - dby), -bx2, -by2, -(ax - ax2), -(ay - ay2));
+    }
+  })(0, 0, 0, h, w, 0);          // major axis = y: starts at (0,0), ends at (0,h-1)
+  return out;
+}
+
+// World layout (in cells): row 0 is the head's runway, rows GAP+1.. hold the coils.
+// The path runs: coils (bottom-left -> top-left), up the left edge, then right along row 0.
+const px = [], py = [];
+{
+  const g = gilbert(COLS, ROWS);
+  for (let i = 0; i < g.length; i += 2) { px.push(g[i]); py.push(GAP + 1 + (ROWS - 1 - g[i + 1])); }
+  for (let y = GAP; y >= 0; y--) { px.push(0); py.push(y); }
+  for (let x = 1; x < COLS; x++) { px.push(x); py.push(0); }
+}
+const N = px.length;
+let pathOK = true;
+for (let i = 1; i < N; i++) if (Math.abs(px[i] - px[i - 1]) + Math.abs(py[i] - py[i - 1]) !== 1) pathOK = false;
+window.__pathOK = pathOK;
+if (!pathOK) console.error('path has non-unit steps');
+
+const WCX = (COLS - 1) / 2, WCY = (GAP + ROWS) / 2;          // world centre
+const HEAD_END_K = (N - 1 - 12) * P;                         // head position (art px along path) at t = DUR
+const HEAD_START_K = HEAD_END_K - Math.floor(DUR * STEP_RATE);
+const LEN_CELLS = Math.floor(HEAD_START_K / P) - 2;          // snake length
+
+// ---------------------------------------------------------------- sprites
+const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1];               // 0:R 1:D 2:L 3:U
+const mod = (a, n) => ((a % n) + n) % n;
+const dirOf = (i, j) => { const dx = px[j] - px[i], dy = py[j] - py[i]; return dx === 1 ? 0 : dy === 1 ? 1 : dx === -1 ? 2 : 3; };
+
+function mkCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+// Scale pattern, repeating every 32 art px (4 cells). r = distance from head, a = 0..5 across.
+function pat(r, a) {
+  const c = a === 2 || a === 3, d = Math.min(r, 32 - r), e = Math.abs(r - 16);
+  if (d <= 1) return c ? 'Y' : (a >= 1 && a <= 4 ? 'D' : 'G');
+  if (d === 2) return c ? 'D' : 'G';
+  if (e <= 1) return c ? 'L' : 'G';
+  if (r === 8 || r === 24) return (a === 1 || a === 4) ? 'D' : 'G';
+  return 'G';
+}
+
+function inBody(u, v, di, dn) {
+  const tin = u * DX[di] + v * DY[di], ain = -u * DY[di] + v * DX[di];
+  if (tin < 3 && Math.abs(ain) < 3) return true;
+  const to = u * DX[dn] + v * DY[dn], ao = -u * DY[dn] + v * DX[dn];
+  return to > -3 && Math.abs(ao) < 3;
+}
+
+const bodyCache = new Map();
+function bodySprite(di, dn, ph) {
+  const key = (di * 4 + dn) * 32 + ph;
+  let c = bodyCache.get(key);
+  if (c) return c;
+  c = mkCanvas(P, P);
+  const g = c.getContext('2d');
+  for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) {
+    const u = x - 3.5, v = y - 3.5;
+    if (!inBody(u, v, di, dn)) continue;
+    let col;
+    if (!inBody(u + 1, v, di, dn) || !inBody(u - 1, v, di, dn) || !inBody(u, v + 1, di, dn) || !inBody(u, v - 1, di, dn)) {
+      col = 'o';
+    } else {
+      const tin = u * DX[di] + v * DY[di], ain = -u * DY[di] + v * DX[di];
+      const to = u * DX[dn] + v * DY[dn], ao = -u * DY[dn] + v * DX[dn];
+      const useIn = di === dn || tin + to < 0;
+      const along = Math.floor(useIn ? tin : to), across = Math.floor(useIn ? ain : ao) + 3;
+      col = pat(mod(ph - along, 32), across);
+    }
+    g.fillStyle = C[col];
+    g.fillRect(x, y, 1, 1);
+  }
+  bodyCache.set(key, c);
+  return c;
+}
+
+// Head, drawn facing right. Column 3 / row 5 is the anchor (the head's position on the path).
+const HEAD = [
+  '....ooooo.....',
+  '..ooGGGGGoo...',
+  'oooGGGGwwGGo..',
+  'GGGGGLGwkGGGo.',
+  'GGGGLLLGGGGGGo',
+  'GGGGLLLGGGGGGo',
+  'GGGGGLGwkGGGo.',
+  'oooGGGGwwGGo..',
+  '..ooGGGGGoo...',
+  '....ooooo.....',
+];
+const TONGUE = [
+  [],
+  [[14, 4], [14, 5], [15, 4], [15, 5]],
+  [[14, 4], [14, 5], [15, 4], [15, 5], [16, 4], [16, 5], [17, 3], [17, 6], [18, 2], [18, 7]],
+];
+const HS = 40;                                               // head sprite canvas size (art px), anchor at centre
+const headSprites = [];                                      // [dir][tongueState]
+for (let d = 0; d < 4; d++) {
+  headSprites.push(TONGUE.map(tongue => {
+    const c = mkCanvas(HS, HS), g = c.getContext('2d');
+    const put = (col, row, colour) => {
+      const a = col - 3 + 0.5, b = row - 5 + 0.5;
+      const ra = d === 0 ? a : d === 1 ? -b : d === 2 ? -a : b;
+      const rb = d === 0 ? b : d === 1 ? a : d === 2 ? -b : -a;
+      g.fillStyle = colour;
+      g.fillRect(Math.floor(HS / 2 + ra), Math.floor(HS / 2 + rb), 1, 1);
+    };
+    HEAD.forEach((line, row) => [...line].forEach((ch, col) => { if (ch !== '.') put(col, row, C[ch]); }));
+    tongue.forEach(([col, row]) => put(col, row, C.tongue));
+    return c;
+  }));
+}
+
+// ---------------------------------------------------------------- pixel font (5x7)
+const FONT = {
+  '0': '01110100011001110101110011000101110', '1': '00100011000010000100001000010001110',
+  '2': '01110100010000100010001000100011111', '3': '11110000010000101110000010000111110',
+  '4': '00010001100101010010111110001000010', '5': '11111100001111000001000011000101110',
+  '6': '00110010001000011110100011000101110', '7': '11111000010001000100010000100001000',
+  '8': '01110100011000101110100011000101110', '9': '01110100011000101111000010001001100',
+  'L': '10000100001000010000100001000011111', 'E': '11111100001000011110100001000011111',
+  'N': '10001110011010110011100011000110001', 'G': '01110100011000010111100011000101111',
+  'T': '11111001000010000100001000010000100', 'H': '10001100011000111111100011000110001',
+  ':': '00000001000010000000001000010000000', ',': '00000000000000000000001000010001000',
+  ' ': '00000000000000000000000000000000000',
+};
+function drawText(g, str, cx, y, s) {
+  let x = Math.round(cx - (str.length * 6 - 1) * s / 2);
+  for (const ch of str) {
+    const bits = FONT[ch] || FONT[' '];
+    for (let i = 0; i < 35; i++) if (bits[i] === '1') g.fillRect(x + (i % 5) * s, y + Math.floor(i / 5) * s, s, s);
+    x += 6 * s;
+  }
+}
+
+// ---------------------------------------------------------------- render
+const canvas = document.getElementById('c');
+canvas.width = CW; canvas.height = CH;
+const ctx = canvas.getContext('2d');
+const clamp01 = x => Math.max(0, Math.min(1, x));
+const smooth = u => u * u * (3 - 2 * u);
+const FAR = [C.D, C.G, '#62cf6c', C.G];
+
+function render(t) {
+  // --- snake state
+  const headK = Math.min(HEAD_END_K - Math.floor((DUR - t) * STEP_RATE + 1e-6), (N - 2) * P);
+  const i0 = Math.floor(headK / P), f = headK - i0 * P;
+  const hd = dirOf(i0, i0 + 1);
+  const hx = px[i0] + DX[hd] * f / P, hy = py[i0] + DY[hd] * f / P;
+  const tailCell = Math.max(0, i0 - LEN_CELLS);
+
+  // --- camera: zoom out exponentially while the head drifts from centre to its final spot
+  const p = smooth(clamp01((t - Z0) / (Z1 - Z0)));
+  const scale = S0 * Math.pow(S1 / S0, p);
+  const lag = 2 * (1 - smooth(clamp01(t / Z0)));             // head starts left of centre, catches up
+  const sox = -lag * S0 * (1 - p) + (hx - WCX) * S1 * p;
+  const soy = ((hy - WCY) * S1 - HUD_H / 2) * p;
+  const offX = Math.round(CW / 2 + sox - hx * scale);
+  const offY = Math.round(CH / 2 + soy - hy * scale);
+  const viewH = CH - HUD_H;
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, CW, CH);
+
+  // --- ground speckles (only up close; gives a sense of motion)
+  const artPx = scale / P;
+  if (artPx >= 4) {
+    ctx.globalAlpha = clamp01((artPx - 4) / 6);
+    const x0 = Math.floor(-offX / scale - 1), x1 = Math.ceil((CW - offX) / scale + 1);
+    const y0 = Math.floor(-offY / scale - 1), y1 = Math.ceil((viewH - offY) / scale + 1);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      let h = Math.imul(x * 374761393 + y * 668265263, 1274126177); h ^= h >>> 13;
+      if ((h & 3) !== 0) continue;
+      ctx.fillStyle = (h & 4) ? C.speck1 : C.speck2;
+      const ax = (h >>> 3) & 7, ay = (h >>> 6) & 7;
+      const sx = Math.round(offX + (x - 0.5 + ax / P) * scale), sy = Math.round(offY + (y - 0.5 + ay / P) * scale);
+      ctx.fillRect(sx, sy, Math.ceil(artPx), Math.ceil(artPx));
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // --- body
+  let visible = 0;
+  const m = scale;                                           // cull margin
+  if (scale >= 12) {
+    for (let i = tailCell; i <= i0; i++) {
+      const cx = offX + px[i] * scale, cy = offY + py[i] * scale;
+      if (cx < -m || cx > CW + m || cy < -m || cy > viewH + m) continue;
+      if (cx >= 0 && cx <= CW && cy >= 0 && cy <= viewH) visible++;
+      const dn = dirOf(i, i + 1), di = i > tailCell ? dirOf(i - 1, i) : dn;
+      const spr = bodySprite(di, dn, mod(headK - i * P, 32));
+      const x0 = Math.round(cx - scale / 2), y0 = Math.round(cy - scale / 2);
+      ctx.drawImage(spr, x0, y0, Math.round(cx + scale / 2) - x0, Math.round(cy + scale / 2) - y0);
+    }
+  } else {
+    const half = Math.max(1, Math.round(scale / 3));
+    for (let pass = 0; pass < 3; pass++) {
+      ctx.fillStyle = FAR[pass];
+      for (let i = tailCell; i < i0; i++) {
+        const band = (i0 - i) & 3;
+        if ((band === 3 ? 1 : band) !== pass) continue;
+        const ax = Math.round(offX + px[i] * scale), ay = Math.round(offY + py[i] * scale);
+        if (ax < -m || ax > CW + m || ay < -m || ay > viewH + m) continue;
+        const bx = Math.round(offX + px[i + 1] * scale), by = Math.round(offY + py[i + 1] * scale);
+        const x0 = Math.min(ax, bx) - half, y0 = Math.min(ay, by) - half;
+        ctx.fillRect(x0, y0, Math.abs(bx - ax) + 2 * half, Math.abs(by - ay) + 2 * half);
+        if (ax >= 0 && ax <= CW && ay >= 0 && ay <= viewH) visible++;
+      }
+    }
+    visible++;                                               // the head's own cell
+  }
+
+  // --- head
+  {
+    const cyc = t % 1.9;
+    const tongue = cyc < 0.07 ? 1 : cyc < 0.30 ? 2 : cyc < 0.37 ? 1 : (cyc > 0.55 && cyc < 0.62) ? 1 : (cyc >= 0.62 && cyc < 0.80) ? 2 : 0;
+    const spr = headSprites[hd][tongue];
+    const cx = offX + hx * scale, cy = offY + hy * scale, r = HS / 2 * artPx;
+    const x0 = Math.round(cx - r), y0 = Math.round(cy - r);
+    ctx.drawImage(spr, x0, y0, Math.round(cx + r) - x0, Math.round(cy + r) - y0);
+  }
+
+  // --- HUD
+  ctx.fillStyle = C.hud;
+  ctx.fillRect(0, viewH, CW, HUD_H);
+  ctx.fillStyle = C.hudLine;
+  ctx.fillRect(0, viewH, CW, 2);
+  ctx.fillStyle = C.text;
+  const fs = Math.round(CW / 180);
+  drawText(ctx, 'LENGTH: ' + visible.toLocaleString('en-US'), CW / 2, viewH + Math.round((HUD_H - 7 * fs) / 2), fs);
+}
+window.renderAt = render;                                    // for frame-by-frame capture
+
+// ---------------------------------------------------------------- playback / recording
+const LOOP = DUR + 2.5;
+let t0 = performance.now(), pausedAt = null, rec = null;
+const fixedT = Q.has('t') ? +Q.get('t') : null;
+
+function startRec() {
+  if (rec) return;
+  const mime = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']
+    .find(m => MediaRecorder.isTypeSupported(m));
+  const chunks = [];
+  rec = new MediaRecorder(canvas.captureStream(30), { mimeType: mime, videoBitsPerSecond: 16e6 });
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+    a.download = 'longest-snake.' + (mime.includes('mp4') ? 'mp4' : 'webm');
+    a.click();
+    rec = null;
+    document.getElementById('hint').textContent = 'saved ' + a.download;
+  };
+  pausedAt = null; t0 = performance.now();
+  rec.start();
+  document.getElementById('hint').textContent = 'recording… (stops automatically)';
+}
+
+addEventListener('keydown', e => {
+  if (e.key === ' ') { if (pausedAt == null) pausedAt = performance.now(); else { t0 += performance.now() - pausedAt; pausedAt = null; } }
+  if (e.key === 'r' || e.key === 'R') { t0 = performance.now(); pausedAt = null; }
+  if (e.key === 'v' || e.key === 'V') startRec();
+});
+
+function frame(now) {
+  if (fixedT != null) { render(fixedT); return; }
+  if (pausedAt == null) {
+    let t = (now - t0) / 1000;
+    if (t > LOOP) { if (rec) rec.stop(); t0 = now; t = 0; }
+    render(t);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
